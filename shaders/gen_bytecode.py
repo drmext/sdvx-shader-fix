@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract/rewrite SDVX HLSL, compile with fxc, emit shaders_bytecode.h
 
-Matched at runtime by (src_len, profile, entry) when Wine D3DX fails.
+Matched at runtime by original source content, length, profile and entry.
 REWRITE entries compile alternate register-based HLSL for effect-style
 sources that use illegal sampler_state in D3DXCompileShader.
 
@@ -26,6 +26,8 @@ DLL_EARLY = os.path.join(ROOT, "soundvoltex-2020011500.dll")  # Early full Cubis
 # (name, src_len, profile, entry, marker, must_all, must_not)
 # must_all / must_not are tuples of bytes substrings.
 EXTRACT = [
+    # Same length/profile/entry as csm_premult_ps; content keys distinguish them.
+    ("filter_rgb_ps", 760, "ps_3_0", "PixelShaderEntryPoint", b"rgbStrength", (b"uvR", b"uvG"), (b"multiplyColor",)),
     ("p3d_ps_mrt", 506, "ps_3_0", "PixelShaderEntryPoint", b"COLOR1", (b"samplerTexture",), ()),
     ("p3d_ps_tex", 440, "ps_3_0", "PixelShaderEntryPoint", b"tex2D(samplerTexture", (b"PixelShaderEntryPoint",), (b"COLOR1",)),
     ("p3d_ps_color", 364, "ps_3_0", "PixelShaderEntryPoint", b"PixelShaderOutput", (b"PixelShaderEntryPoint",), (b"sampler",)),
@@ -383,7 +385,8 @@ def find_shader(
     )
 
 
-def compile_one(name: str, src: bytes, profile: str, entry: str, src_len: int):
+def compile_one(name: str, src: bytes, profile: str, entry: str, src_len: int,
+                match_src: bytes | None = None):
     hlsl_path = os.path.join(HERE, name + ".hlsl")
     cso_path = os.path.join(HERE, name + ".cso")
     with open(hlsl_path, "wb") as f:
@@ -397,7 +400,8 @@ def compile_one(name: str, src: bytes, profile: str, entry: str, src_len: int):
         raise SystemExit(r.returncode)
     with open(cso_path, "rb") as f:
         cso = f.read()
-    key = fnv1a64(src + b"\0" + entry.encode() + b"\0" + profile.encode())
+    key = (fnv1a64(match_src + b"\0" + entry.encode() + b"\0" + profile.encode())
+           if match_src is not None else 0)
     print(f"  {name}: match_src_len={src_len} cso={len(cso)}")
     return (name, profile, entry, src_len, key, cso)
 
@@ -445,11 +449,18 @@ def main() -> int:
 
     for name, src_len, profile, entry, marker, must_all, must_not in EXTRACT:
         src = find_shader(late, marker, src_len, must_all, must_not)
-        entries.append(compile_one(name, src, profile, entry, src_len))
+        entries.append(compile_one(name, src, profile, entry, src_len, match_src=src))
 
     for name, src_len, profile, entry, rewrite in REWRITES:
         src = rewrite.encode("ascii")
-        entries.append(compile_one(name, src, profile, entry, src_len))
+        try:
+            original = find_shader(late, entry.encode("ascii"), src_len)
+        except ValueError:
+            if name != "afp_hsv_legacy_ps":
+                raise
+            original = None
+            print("Legacy HSV original unavailable; using guarded legacy signature")
+        entries.append(compile_one(name, src, profile, entry, src_len, match_src=original))
 
     fx_late = find_shader(late, b"ShaderNames_Normal", 760, (b"PixelNormal",), ())
     fx_full_early = find_shader(
